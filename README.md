@@ -4,6 +4,10 @@ Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Ne
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the DGX Spark (GB10, Arm64), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basalt.jgulfo.com](https://basalt.jgulfo.com).
 
+**About this fork.** This fork simulates Basalt's `peer` and `split` layouts on one discrete GPU for testing and benchmarking.
+Use `--diag-gpu-simulate MIB,MIB,...` with `--gpu 0 --gpu-mode peer` or `--gpu-mode split`. Each logical card gets its own
+VRAM budget and exchanges data through pinned host RAM over the same physical PCIe link. [Supported models and usage](docs/configuration/diagnostics.md#dumps-and-speculation-tests).
+
 <p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
 
 **Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
@@ -23,10 +27,12 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the DGX Spa
 
 ## Quick start
 
-Prebuilt Linux (x64 and Arm64) and Windows archives are attached to each [release](https://github.com/jesdga95/basalt/releases) ([what they need](docs/platforms.md#release-archives)); otherwise build from source:
+Prebuilt Linux (x64 and Arm64) and Windows archives are attached to [upstream releases](https://github.com/jesdga95/basalt/releases)
+([requirements](docs/platforms.md#release-archives)). Build this fork from source.
 
 ```sh
-git clone https://github.com/jesdga95/basalt && cd basalt
+git clone https://github.com/64kramsystem/basalt-du-gust-is-megl-che-uan
+cd basalt-du-gust-is-megl-che-uan
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
 cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
                                         # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))

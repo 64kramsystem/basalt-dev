@@ -37,6 +37,7 @@ int cache_fill(Context& context) {
     // expert tier is filled, when the GDN mixer split is taken; without it the head's peer rows fit in what the tier
     // leaves free
     auto peer_split_bytes = [&](int dev0) -> int64_t {
+        if (o.gpus.simulated) return 0;
         const int64_t gs = basalt::core::Verifier::gs_peer_bytes(wt, g, dev0, o.peer_device);
         if (gs == 0) return 0;
         const int64_t hs = native_head.loaded()
@@ -45,25 +46,28 @@ int cache_fill(Context& context) {
         return hs + gs;
     };
     // what one peer card can hold of experts: its free memory less its tier's buffers and reserve
-    auto card_room = [&](int dev, int cur) -> uint64_t {
+    auto card_room = [&](size_t peer, int dev, int cur) -> uint64_t {
         size_t pfree = 0, ptotal = 0;
         if (cudaSetDevice(dev) != cudaSuccess || basalt::core::gpu_mem_info(&pfree, &ptotal) != cudaSuccess) return 0;
+        if (o.gpus.simulated) pfree = std::min<uint64_t>(pfree, o.gpus.cards[peer + 1].free);
         const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_mib, 128) << 20) +
-                                 (dev == o.peer_device ? peer_prompt_bytes() : 0) +
+                                 (peer == 0 ? peer_prompt_bytes() : 0) +
                                  basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) +
-                                 (dev == o.peer_device ? (uint64_t) peer_split_bytes(cur) : 0);
+                                 (peer == 0 ? (uint64_t) peer_split_bytes(cur) : 0);
         return (uint64_t) pfree > reserve ? (uint64_t) pfree - reserve : 0;
     };
     auto peer_expert_room = [&]() -> uint64_t {
         uint64_t room = 0;
-        if (o.peer_device < 1) return 0;
+        if (o.peer_device < 0) return 0;
         int cur = 0, count = 0;
         if (cudaGetDevice(&cur) != cudaSuccess || cudaGetDeviceCount(&count) != cudaSuccess) {
             (void) cudaGetLastError();
             return 0;
         }
-        for (int dev : o.peer_devices)   // (each card once: gpu names a card once)
-            if (dev < count) room += card_room(dev, cur);
+        for (size_t peer = 0; peer < o.peer_devices.size(); ++peer) {
+            const int dev = o.peer_devices[peer];
+            if (dev < count) room += card_room(peer, dev, cur);
+        }
         (void) cudaSetDevice(cur);
         (void) cudaGetLastError();
         return room;
@@ -148,12 +152,14 @@ int cache_fill(Context& context) {
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), (double) fill_bytes / 1e6);
     }
 
-    for (auto& stp : stages) {
-        GpuStage& st = *stp;
+    for (size_t i = 0; i < stages.size(); ++i) {
+        GpuStage& st = *stages[i];
         const auto& lay = basalt::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
         // to hold back is the windows - and `free_b` has already lost the drafter.
-        const int64_t room = stage_room(st.dev, true, 0);
+        const uint64_t budget = o.gpus.simulated ? o.gpus.cards[i + 1].free : UINT64_MAX;
+        const uint64_t cap = budget - std::min(budget, st.simulated_used);
+        const int64_t room = stage_room(st.dev, true, 0, cap);
         const basalt::core::OnDevice on(st.dev);
         {
             size_t fb = 0, tb = 0;

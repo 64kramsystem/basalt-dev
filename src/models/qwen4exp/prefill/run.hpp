@@ -48,7 +48,7 @@ struct Prefill::Run {
     const Clock::time_point t_start = Clock::now();
     const int64_t LB = owner.stage_lb_, LE = owner.stage_le_;
     // the card the ring's other-card copies come from (--peer-exclusive's peer, or set_ring_remote's card)
-    const int remote_device = m.ring_peer ? m.ring_peer->device() : m.remote_dev;
+    const int remote_device = m.ring_peers.empty() ? m.remote_dev : m.ring_peers.front()->device();
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);

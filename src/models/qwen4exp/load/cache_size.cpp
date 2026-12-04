@@ -16,6 +16,7 @@ int cache_size(Context& context) {
     auto& expert_total_bytes = *context.expert_total_bytes;
     auto& wt = *context.wt;
     auto& ss = *context.ss;
+    auto& stages = *context.stages;
     auto& kv_floor = *context.kv_floor;
     auto& bslot_ss = *context.bslot_ss;
     auto& slot_kv_cuda0 = *context.slot_kv_cuda0;
@@ -35,11 +36,11 @@ int cache_size(Context& context) {
     // what the peer's prompt buffers take on its card: they are allocated after its tier is filled, so the tier leaves them
     // free.  A peer takes the rows of the routed-only chunks up to kPeerSlowRows, no streamed chunk.
     auto peer_prompt_bytes = [&]() -> uint64_t {
-        return o.serve && o.peer_device >= 1 ? basalt::prefill::Prefill::peer_bytes(o.prefill_chunk) : 0;
+        return o.serve && o.peer_device >= 0 ? basalt::prefill::Prefill::peer_bytes(o.prefill_chunk) : 0;
     };
     // the GDN mixer split is priced once, before either card sizes its experts: its peer reserve displaces experts
     // only when the cards cannot hold them all
-    if (o.peer_device >= 1) {
+    if (o.peer_device >= 0 && !o.gpus.simulated) {
         int d0 = 0, count = 0;
         size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
         cudaGetDevice(&d0);
@@ -67,12 +68,25 @@ int cache_size(Context& context) {
     // Profiled slots are padded; sizing and allocation must charge the same stride.
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
+    uint64_t held_by_peer = 0;
+    if (o.gpus.simulated) {
+        held_by_peer = o.gpus.unassigned;
+        for (size_t card = 1; card < o.gpus.cards.size(); ++card) {
+            const uint64_t budget = o.gpus.cards[card].free;
+            const uint64_t already_used = card <= stages.size() ? stages[card - 1]->simulated_used : 0;
+            held_by_peer += budget - std::min(budget, already_used);
+        }
+    }
+    const auto main_free = [&](size_t physical) {
+        return physical - std::min<uint64_t>(physical, held_by_peer);
+    };
     const bool auto_cache = o.expert_cache < 0;
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = main_free(free_b);
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
@@ -100,7 +114,7 @@ int cache_size(Context& context) {
         const int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
                                                     late_room + ((int64_t) vram_floor_mib() << 20));
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
-        if (o.peer_device >= 1) {
+        if (o.peer_device >= 0 && !o.gpus.simulated) {
             int d0 = 0;
             cudaGetDevice(&d0);
             late_b += basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
@@ -209,12 +223,13 @@ int cache_size(Context& context) {
                          slot_kv_cuda0 == 0 ? "" : (", or fewer --parallel slots / no --slot-full-context (the slot sessions take " +
                                                     std::to_string(slot_kv_cuda0 >> 20) + " MiB)").c_str());
         }
-    } else if (multi_gpu && o.expert_cache > 0) {
+    } else if ((multi_gpu || o.gpus.simulated) && o.expert_cache > 0) {
         // an explicit cache size leaves room for the prompt path's buffers and the reserve, or the first prompt
         // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = main_free(free_b);
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
@@ -233,6 +248,7 @@ int cache_size(Context& context) {
     if (o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = main_free(free_b);
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * cache_slot_bytes;   // what the uniform sizing granted
         const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
@@ -330,6 +346,7 @@ int cache_size(Context& context) {
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             basalt::core::gpu_mem_info(&free_b, &total_b);
+            free_b = main_free(free_b);
             const int64_t want = (int64_t) o.vram_reserve_mib << 20;
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB

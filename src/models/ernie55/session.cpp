@@ -1541,7 +1541,7 @@ private:
                     ++n_prompt_bus_;
                 } else if (src.peer) {
                     core::PeerExperts* pe = tier->peer_for(moe_l);
-                    cudaMemcpyPeerAsync(dst, m_.device(), src.peer, pe->device(), el.blob_bytes, copy_stream_);
+                    if (!pe->copy_blob_to(dst, m_.device(), src.peer, el.blob_bytes, copy_stream_, err)) return false;
                 } else if (!stage_from_file(el, e, q, dst, err)) {   // only the file holds it (a spilled pack)
                     return false;
                 }

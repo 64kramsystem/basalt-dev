@@ -44,12 +44,28 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--diag-gpu-check` | CLI | With `--tokens-file`, `--max-new N` and two or more cards: the prompt and N greedy steps, each step's logits recorded (`--diag-gpu-trace FILE`) or compared with a reference run's (`--diag-gpu-ref FILE`, which feeds the reference's picks so every step sees the same context): bitwise steps, greedy identity, KLD (mean and worst step), top-1 ([several GPUs](../design/multi-gpu.md)). |
 | `--diag-gpu-cut L` | CLI, serve | With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model. |
 | `--diag-gpu-same` | serve | Flash-Next with `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference. |
+| `--diag-gpu-simulate MIB,MIB,...` | CLI, serve, bench | Two or more logical GPU budgets in MiB on one discrete GPU. The model's GPU count limits apply. |
 | `--diag-main-card-bits` | CLI, serve | Flash-Next: the other cards' stages run the main card's cuBLAS algorithms and plan by its SM count, so a peer's prompt stages and a split are bitwise against the main card (and `--diag-gpu-same`). A normal run lets each card use its own, which costs nothing and keeps the BF16 KLD level; the flag costs about 0.6% of a 64K prefill. |
 | `--diag-fixed-experts` | CLI, serve | Flash-Next: a prompt's experts all run on the GPU and a window's verifiers see none in VRAM, so the CPU pool computes every window row; two placements of the same experts (a split and its `--diag-gpu-same` reference) then compute the same rows. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |
 | `--diag-tier-frozen` | CLI, serve | DeepSeek: fixed placement (no copies or promotion). |
 | `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
+
+For example, pass `--gpu 0 --gpu-mode peer --diag-gpu-simulate 8000,7900,7800,7700` for four logical GPUs on CUDA0.
+For split, use `--gpu-mode split`. Pass the diagnostic flag after `--` to `basalt-bench`.
+
+| Model | Logical GPUs in peer | Logical GPUs in split |
+| --- | --- | --- |
+| Flash-Next with `--serve` | 2–4 | 2–8 |
+| DeepSeek-V4.1-Flash | 2–5 | |
+| ERNIE-5.5-Flash and Hy4-flash | 2–4 | |
+| Inkling 2 Mini | | 2 |
+The budgets must fit in the GPU's free VRAM after CUDA starts.
+Each logical card owns its placement. Expert inputs and results pass through mapped or pinned host memory.
+An expert weight copied to the other logical card goes device to host and then host to device.
+Layer split sends activations and draft taps through pinned host memory.
+All logical cards share the physical card's compute, memory bandwidth and PCIe link. Timing describes that shared GPU.
 
 ## Experts and n-gram table
 

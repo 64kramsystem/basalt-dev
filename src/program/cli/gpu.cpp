@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cuda_runtime.h>
+#include <numeric>
 #include <string>
 
 namespace basalt::program::cli {
@@ -31,7 +32,9 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     }
     bool known = false;
     const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
-    bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
+    bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known, o.diag_gpu_simulate);
+    if (choice.error.empty() && !choice.simulated_bytes.empty() && o.diag_gpu_same)
+        choice.error = "--diag-gpu-simulate cannot be combined with --diag-gpu-same";
     if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, adapter->model_name(), adapter->gpu_modes(), visible);
     if (o.gpu_plan) {
         std::string lossy;
@@ -68,6 +71,28 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         gc.cards.push_back(c);
         chosen_cards.push_back(c.info);
     }
+    if (!choice.simulated_bytes.empty()) {
+        int integrated = 0;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0) != cudaSuccess || integrated != 0) {
+            basalt::log::error("basalt", "--diag-gpu-simulate needs a discrete GPU for PCIe transfers");
+            return 2;
+        }
+        const uint64_t free = basalt::core::card_free_bytes(0);
+        const uint64_t total = std::accumulate(choice.simulated_bytes.begin(), choice.simulated_bytes.end(), uint64_t{0});
+        if (total > free) {
+            basalt::log::error("basalt", "--diag-gpu-simulate: budgets total %llu MiB, CUDA0 has %llu MiB free",
+                              (unsigned long long) (total >> 20), (unsigned long long) (free >> 20));
+            return 2;
+        }
+        gc.simulated = true;
+        gc.unassigned = free - total;
+        const auto physical = gc.cards.front();
+        gc.cards.resize(choice.simulated_bytes.size(), physical);
+        for (size_t i = 0; i < gc.cards.size(); ++i) {
+            gc.cards[i].free = choice.simulated_bytes[i];
+            gc.cards[i].label += " logical card " + std::to_string(i);
+        }
+    }
     int drv = 0, rt = 0;
     (void) cudaDriverGetVersion(&drv);
     (void) cudaRuntimeGetVersion(&rt);
@@ -77,7 +102,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     basalt::log::info("basalt", "%s", basalt::model::gpu_start_line(gc).c_str());
     // An integrated GPU takes its memory from the system's: what the driver reports for it, beside the RAM the host has
     // and the reserve the planner keeps clear of that report.
-    for (size_t d = 0; d < gc.cards.size(); ++d) {
+    for (size_t d = 0; d < choice.cards.size(); ++d) {
         int integrated = 0;
         if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, (int) d) != cudaSuccess || integrated == 0) {
             (void) cudaGetLastError();
@@ -102,9 +127,9 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     }
     // a split hands a window's activations from one card to the next and a peer reads its experts device to device: both
     // want peer access, which every pair opts into once per process
-    if (gc.cards.size() > 1) {
+    if (choice.cards.size() > 1) {
         int tried = 0;
-        const int pairs = basalt::core::enable_peer_access((int) gc.cards.size(), tried);
+        const int pairs = basalt::core::enable_peer_access((int) choice.cards.size(), tried);
         if (tried > 0) basalt::log::info("basalt", "peer access: %d of %d ordered pairs enabled", pairs, tried);
     }
     return std::nullopt;

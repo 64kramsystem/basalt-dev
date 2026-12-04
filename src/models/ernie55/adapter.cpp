@@ -53,7 +53,7 @@ public:
     }
 
     PreTokenizer pretokenizer() const override { return {"ernie55", pretok_ernie55}; }
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0}; }
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0, false, true}; }
     const char* model_name() const override { return "ERNIE-5.5-Flash"; }
     const char* community_kv() const override { return "fp8"; }
 

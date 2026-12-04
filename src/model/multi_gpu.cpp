@@ -210,9 +210,12 @@ std::string gpu_start_line(const GpuCards& c) {
     else if (c.mode == program::GpuMode::Split) sh = shares_for(c, ShareUse::Split);
     else if (!c.given.empty()) sh = shares_for(c, ShareUse::Split);
     else sh = {std::vector<double>(c.cards.size(), 1.0 / (double) c.cards.size()), "equal"};
-    std::string line = std::string("gpus: ") + mode;
-    for (size_t i = 0; i < c.cards.size(); ++i)
-        line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : std::string(" ") + mode) + ", share " + share_text(sh.of[i]);
+    std::string line = std::string("gpus: ") + mode + (c.simulated ? " simulated on CUDA0 via pinned host memory" : "");
+    for (size_t i = 0; i < c.cards.size(); ++i) {
+        const auto& card = c.cards[i];
+        line += "; " + (c.simulated ? card.label + " (" + gib(card.free) + ")" : card_name(card)) +
+                (i == 0 ? " main" : std::string(" ") + mode) + ", share " + share_text(sh.of[i]);
+    }
     return line + " (" + sh.from + ")";
 }
 
@@ -220,7 +223,8 @@ std::string gpu_parts_line(const GpuCards& c, const std::vector<std::string>& pa
     std::string line;
     for (size_t i = 0; i < c.cards.size() && i < parts.size(); ++i)
         if (!parts[i].empty())
-            line += (line.empty() ? "gpus: " : "; ") + (c.cards[i].info.name.empty() ? std::string("GPU") : c.cards[i].info.name) + " " +
+            line += (line.empty() ? "gpus: " : "; ") + (c.simulated ? c.cards[i].label :
+                    c.cards[i].info.name.empty() ? std::string("GPU") : c.cards[i].info.name) + " " +
                     parts[i];
     return line;
 }

@@ -571,7 +571,7 @@ def gpu_text(value) -> str:
 GPU_MODES = ("peer", "split", "tensor")
 
 
-def check_gpu(value, mode=None, share=None) -> None:
+def check_gpu(value, mode=None, share=None, *, simulation=None) -> None:
     """ValueError with the engine's text unless gpu, gpu-mode and gpu-share read as settings. What needs the cards (`all`)
     or the model is left to the engine's --gpu-plan."""
     text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
@@ -586,6 +586,11 @@ def check_gpu(value, mode=None, share=None) -> None:
         cards = len(items)
     if mode_text and mode_text not in GPU_MODES:
         raise ValueError(f'gpu-mode "{mode_text}": expected peer, split or tensor; see docs/configuration/gpus.md')
+    if simulation:
+        # The engine validates the budgets and the physical card count when gpu is all.
+        if (cards is not None and cards != 1) or mode_text not in ("peer", "split"):
+            raise ValueError("--diag-gpu-simulate needs one physical GPU and gpu-mode peer or split")
+        cards = len(simulation.split(","))
     shown = text or "0"
     if cards is not None and cards > 1 and not mode_text:
         raise ValueError(f"gpu {text} names {cards} cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md")

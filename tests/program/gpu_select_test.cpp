@@ -42,7 +42,7 @@ static GpuCard card(int smi, const char* name, int major, int minor, double gbps
 }
 
 static GpuChoice pick(const std::string& text, const std::vector<GpuCard>& v, const std::string& mode = "",
-                      const std::string& share = "", bool known = true) {
+                      const std::string& share = "", bool known = true, const std::string& simulate = "") {
     GpuSpec s;
     GpuMode m = GpuMode::One;
     std::string err;
@@ -51,7 +51,7 @@ static GpuChoice pick(const std::string& text, const std::vector<GpuCard>& v, co
         c.error = err;
         return c;
     }
-    return choose_gpus(s, m, share, v, known);
+    return choose_gpus(s, m, share, v, known, simulate);
 }
 
 static std::string cards(const GpuChoice& c) {
@@ -167,6 +167,46 @@ int main() {
         const std::vector<GpuCard> none;
         CHECK_STR(pick("all", none).error, "gpu all: no GPU is visible");
         CHECK_STR(pick("all", none, "", "", false).error, "gpu all: GPUs not listable (no NVML)");
+    }
+    // Logical budgets share one physical device. A launcher must pass that device to the engine only once.
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32),
+                                        card(1, "RTX PRO 6000", 12, kOursMinor, 1792, 96)};
+        const auto sim = [&](const char* gpu, const char* mode, const char* budgets, const char* share = "") {
+            return pick(gpu, v, mode, share, true, budgets);
+        };
+        const GpuChoice peer = sim("1", "peer", "45056, 45056", "3,1");
+        CHECK_STR(peer.error, "");
+        CHECK_STR(cards(peer), "1");
+        CHECK(peer.mode == GpuMode::Peer && peer.simulated_bytes[0] == 44 * G && peer.simulated_bytes[1] == 44 * G);
+        CHECK(peer.shares.size() == 2 && peer.shares[1] == 0.25);
+        CHECK(gpu_plan_json(v, peer).find("\"simulated_mib\":[45056,45056]") != std::string::npos);
+        CHECK_STR(check_gpu_modes(peer, "Hy4-flash", GpuModes{4, 0, 0, false, true}), "");
+        CHECK_STR(check_gpu_modes(peer, "Flash-Next", GpuModes{4, 8, 0, true, true, true}), "");
+        CHECK_STR(check_gpu_modes(peer, "Qwen3.8-27B", GpuModes{2, 2, 0}),
+                  "--diag-gpu-simulate: Qwen3.8-27B does not simulate gpu-mode peer");
+        const GpuChoice split = sim("1", "split", "32768,49152");
+        CHECK_STR(split.error, "");
+        CHECK_STR(check_gpu_modes(split, "Inkling", GpuModes{2, 2, 0, false, false, true}), "");
+        CHECK_STR(check_gpu_modes(split, "Hy4-flash", GpuModes{4, 0, 0, false, true}),
+                  "gpu-mode split: Hy4-flash does not run it; it runs peer");
+        CHECK(!sim("all", "peer", "45056,45056").error.empty());
+        CHECK(!sim("1", "tensor", "45056,45056").error.empty());
+        CHECK(!sim("1", "peer", "45056,45056", "1").error.empty());
+        const GpuChoice four = sim("0", "peer", "8000,7900,7800,7700", "3,2,2,1");
+        CHECK_STR(four.error, "");
+        CHECK_STR(cards(four), "0");
+        CHECK(four.simulated_bytes.size() == 4 && four.shares.size() == 4);
+        CHECK(gpu_plan_json(v, four).find("\"simulated_mib\":[8000,7900,7800,7700]") != std::string::npos);
+        CHECK_STR(check_gpu_modes(four, "Flash-Next", GpuModes{4, 8, 0, true, true, true}), "");
+        CHECK(!sim("0", "peer", "8000,7900,7800,7700", "1,1").error.empty());
+        const GpuChoice eight = sim("0", "split", "4000,4000,4000,4000,4000,4000,4000,4000");
+        CHECK_STR(eight.error, "");
+        CHECK_STR(check_gpu_modes(eight, "Flash-Next", GpuModes{4, 8, 0, true, true, true}), "");
+        CHECK_STR(check_gpu_modes(eight, "Inkling", GpuModes{2, 2, 0, false, false, true}),
+                  "gpu-mode split: Inkling takes at most 2 cards; gpu names 8");
+        for (const char* bad : {"1", "0,1", "-1,1", ",1", "1.5,2", "18446744073709551615,1", "17592186044415,1"})
+            CHECK(!sim("1", "peer", bad).error.empty());
     }
     // The model's side: the mode it runs and the cards it takes.
     {

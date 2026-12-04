@@ -121,7 +121,7 @@ int model(Context& context) {
         // Multi-GPU: the main card keeps the hottest pairs and one peer takes the pairs after its own.  With gpu-share given
         // on two cards the hottest are interleaved main/peer by the peer's share (peer_hot_share_order), so both cards
         // compute routed experts every layer.
-        if (o.peer_device >= 1 && o.peer_devices.size() == 1 && o.gpus.given.size() == 2) {
+        if (o.peer_device >= 0 && o.peer_devices.size() == 1 && o.gpus.given.size() == 2) {
             size_t at = 0, fill = 0;
             peer_hot_share = o.gpus.given[1];
             const size_t n_moved = peer_hot_share_order(profile, peer_hot_share, at, fill);

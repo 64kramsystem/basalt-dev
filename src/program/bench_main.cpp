@@ -767,7 +767,8 @@ int main(int argc, char** argv) {
         // a community run takes the user's cards and mode like any other, and its row records them in engine_args
         const auto given = [&](const char* flag, const std::string& own) { return has_arg(args, flag) ? arg_value(args, flag) : own; };
         const std::string want = given("--gpu", o.gpu), mode = given("--gpu-mode", o.gpu_mode), share = given("--gpu-share", o.gpu_share);
-        if (!basalt::program::select_gpus(want, mode, share, "basalt-bench", gpu_value, used, gerr)) {
+        const std::string simulate = arg_value(args, "--diag-gpu-simulate");
+        if (!basalt::program::select_gpus(want, mode, share, "basalt-bench", gpu_value, used, gerr, simulate)) {
             basalt::log::error("basalt-bench", "%s", gerr.c_str());
             return 2;
         }
@@ -783,7 +784,7 @@ int main(int argc, char** argv) {
     // the model, then the cards as the run has them (cards, mode, shares), then `tail`: what a plan probe passes the engine
     const auto probe_args = [&](const std::string& model, const std::vector<std::string>& tail) {
         std::vector<std::string> v = {"--model", model, "--gpu", probe_gpu};
-        for (const char* flag : {"--gpu-mode", "--gpu-share"})
+        for (const char* flag : {"--gpu-mode", "--gpu-share", "--diag-gpu-simulate"})
             if (has_arg(args, flag)) v.insert(v.end(), {flag, arg_value(args, flag)});
         v.insert(v.end(), tail.begin(), tail.end());
         return v;

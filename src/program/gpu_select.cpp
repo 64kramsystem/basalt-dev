@@ -8,10 +8,12 @@
 #include "basalt/platform/process.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace basalt::program {
 
@@ -192,7 +194,7 @@ std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
 }
 
 GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& share_text, const std::vector<GpuCard>& visible,
-                      bool known) {
+                      bool known, const std::string& simulate) {
     GpuChoice c;
     const int n = (int) visible.size();
     const std::string shown = spec.kind == GpuSpec::Kind::Unset ? "0" : spec.text;
@@ -226,8 +228,27 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(visible[(size_t) c.cards[0]]) +
                       "; the main card must be " + core::cuda_cc_name());
     // what the settings say about the number of cards
-    const size_t count = c.cards.size();
     const std::string mode_text = gpu_mode_name(mode);
+    if (!simulate.empty()) {
+        if (c.cards.size() != 1 || (mode != GpuMode::Peer && mode != GpuMode::Split))
+            return refuse("--diag-gpu-simulate needs one physical GPU and gpu-mode peer or split");
+        constexpr const char* invalid = "--diag-gpu-simulate needs at least two positive memory budgets in MiB, like 45056,45056";
+        const auto budgets = split_commas(simulate);
+        if (budgets.size() < 2) return refuse(invalid);
+        std::vector<uint64_t> bytes;
+        bytes.reserve(budgets.size());
+        uint64_t total = 0;
+        for (const auto& word : budgets) {
+            uint64_t mib = 0;
+            const auto [end, ec] = std::from_chars(word.data(), word.data() + word.size(), mib);
+            if (ec != std::errc{} || end != word.data() + word.size() || mib == 0 || mib > ((UINT64_MAX - total) >> 20))
+                return refuse(invalid);
+            bytes.push_back(mib << 20);
+            total += bytes.back();
+        }
+        c.simulated_bytes = std::move(bytes);
+    }
+    const size_t count = !c.simulated_bytes.empty() ? c.simulated_bytes.size() : c.cards.size();
     if (count == 1) {
         if (mode != GpuMode::One)
             return refuse("gpu-mode " + mode_text + ": gpu names one card (gpu \"" + shown + "\"); a mode needs two or more");
@@ -259,7 +280,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         for (double v : shares) c.shares.push_back(v / sum);
     }
     // the cards after the main one: a peer takes this build's capability, or sm_89 in a -DPEER_ADA=ON build; split and tensor this capability only
-    for (size_t idx = 1; known && idx < count; ++idx) {
+    for (size_t idx = 1; known && idx < c.cards.size(); ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
         const bool ada = g.cc_major == 8 && g.cc_minor == 9;
@@ -288,10 +309,13 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
             if (takes[i] > 0) runs += (runs.empty() ? "" : " or ") + std::string(names[i]);
         return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") + "; it runs " + runs;
     }
-    if ((int) c.cards.size() > most)
+    if (!c.simulated_bytes.empty() && !(c.mode == GpuMode::Peer ? m.simulate_peer : m.simulate_split))
+        return "--diag-gpu-simulate: " + model + " does not simulate gpu-mode " + name;
+    const size_t count = !c.simulated_bytes.empty() ? c.simulated_bytes.size() : c.cards.size();
+    if (count > (size_t) most)
         return head + " takes at most " + std::to_string(most) + " cards" +
                (c.mode == GpuMode::Peer ? " (the main card and " + std::to_string(most - 1) + (most == 2 ? " peer)" : " peers)") : std::string()) +
-               "; gpu names " + std::to_string(c.cards.size());
+               "; gpu names " + std::to_string(count);
     // an sm_89 peer (a -DPEER_ADA=ON build) runs only the peer kernels that build compiles for it
     for (size_t i = 1; c.mode == GpuMode::Peer && !m.peer_ada && i < c.cards.size(); ++i) {
         const int k = c.cards[i];
@@ -374,20 +398,24 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
         std::snprintf(b, sizeof b, "%.6g", v);
         shares += (shares.empty() ? "" : ",") + std::string(b);
     }
+    std::string budgets;
+    for (uint64_t bytes : c.simulated_bytes)
+        budgets += (budgets.empty() ? "" : ",") + std::to_string(bytes >> 20);
+    const std::string simulation = budgets.empty() ? "" : ",\"simulated_mib\":[" + budgets + "]";
     return "{" + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) + ",\"quality_flags\":" + json_str(quality_flags) +
                                      ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + ",\"spec\":" +
                                      std::to_string(spec) + ",\"max_context\":" + std::to_string(max_context) + ",") + "\"devices\":" + json_str(devices) + ",\"cards\":[" + cards + "],\"mode\":" + json_str(gpu_mode_name(c.mode)) + ",\"shares\":[" + shares + "],\"notes\":[" + notes +
-           "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) + "}";
+           "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) + simulation + "}";
 }
 
 bool select_gpus(const std::string& text, const std::string& mode_text, const std::string& share_text, const char* label,
-                 std::string& engine_value, std::vector<GpuCard>& used, std::string& err) {
+                 std::string& engine_value, std::vector<GpuCard>& used, std::string& err, const std::string& simulate) {
     GpuSpec spec;
     GpuMode mode = GpuMode::One;
     if (!parse_gpu_spec(text, spec, err) || !parse_gpu_mode(mode_text, mode, err)) return false;
     bool known = false;
     const std::vector<GpuCard> visible = visible_gpus(known);
-    const GpuChoice c = choose_gpus(spec, mode, share_text, visible, known);
+    const GpuChoice c = choose_gpus(spec, mode, share_text, visible, known, simulate);
     if (!c.error.empty()) { err = c.error; return false; }
     for (const std::string& s : c.notes) basalt::log::info(label, "%s", s.c_str());
     if (!c.warning.empty()) basalt::log::warn(label, "%s", c.warning.c_str());

@@ -64,6 +64,11 @@ void PeerExperts::close() {
         On on(device_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (refill_) cudaStreamSynchronize(refill_);
+        if (relay_done_) {
+            cudaEventSynchronize(relay_done_);
+            cudaEventDestroy(relay_done_);
+        }
+        if (relay_) cudaFreeHost(relay_);
         cache_.close();
         if (d_x_) cudaFree(d_x_);
         if (d_out_) cudaFree(d_out_);
@@ -87,6 +92,9 @@ void PeerExperts::close() {
         if (fetch_) cudaStreamDestroy(fetch_);
     }
     scratch_base_ = nullptr;
+    relay_ = nullptr;
+    relay_done_ = nullptr;
+    relay_bytes_ = 0;
     scratch_.clear();
     scratch_used_ = 0;
     fetch_ = nullptr;
@@ -161,11 +169,11 @@ uint64_t PeerExperts::slot_bytes(int64_t layer) {
 }
 
 bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff,
-                          std::string& err) {
+                          std::string& err, bool simulated) {
     close();
     int count = 0;
     if (!ck(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
-    if (device < 1 || device >= count) {
+    if (device < (simulated ? 0 : 1) || device >= count) {
         err = "peer experts: CUDA device " + std::to_string(device) + " is not visible (" + std::to_string(count) +
               " devices; set CUDA_VISIBLE_DEVICES)";
         return false;
@@ -232,6 +240,30 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     }
     std::memset(go_, 0, 64);   // the word, and the empty plan a layout's first run reads
     return true;
+}
+
+bool PeerExperts::simulate_link(size_t max_blob, std::string& err) {
+    const On on(device_);
+    if (!ck(cudaHostAlloc(&relay_, max_blob, cudaHostAllocPortable), "PCIe relay buffer", err) ||
+        !ck(cudaEventCreateWithFlags(&relay_done_, cudaEventDisableTiming), "PCIe relay event", err)) return false;
+    relay_bytes_ = max_blob;
+    return true;
+}
+
+bool PeerExperts::copy_blob_to(void* dst, int dst_device, const void* src, size_t bytes, cudaStream_t stream, std::string& err) {
+    if (!relay_)
+        return ck(cudaMemcpyPeerAsync(dst, dst_device, src, device_, bytes, stream), "copy to the primary", err);
+    if (dst_device != device_ || bytes > relay_bytes_) {
+        err = "peer experts: invalid simulated PCIe transfer";
+        return false;
+    }
+    const std::lock_guard<std::mutex> lock(relay_mutex_);
+    if (ck(cudaStreamWaitEvent(stream, relay_done_, 0), "PCIe relay reuse", err) &&
+        ck(cudaMemcpyAsync(relay_, src, bytes, cudaMemcpyDeviceToHost, stream), "PCIe relay download", err) &&
+        ck(cudaMemcpyAsync(dst, relay_, bytes, cudaMemcpyHostToDevice, stream), "PCIe relay upload", err) &&
+        ck(cudaEventRecord(relay_done_, stream), "PCIe relay completion", err)) return true;
+    cudaStreamSynchronize(stream);
+    return false;
 }
 
 uint64_t PeerExperts::room() const {
@@ -426,18 +458,27 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, 1, n_embd_, s, none);
         loaded_.push_back(L);
     }
-    // x (pinned, portable, mapped) and the plan are read where they are by the quantize launch, so the share never
-    // waits behind a slot copy on the card's copy engines; the grouped kernels and the scatter read the counts
-    basalt::kernels::wait_word(go_map_, ++go_seq_, s);
-    basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, (int) (sizeof(Meta) / 4), s);
-    basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cap, cap, d_q8_, d_scratch_,
-                                           d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
-    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, cap, n_embd_, s, dm->count + 1);
-    armed_ = queued_ = true;
+    armed_ = true;
     armed_tok_ = n_tok;
     armed_k_ = k;
+    armed_grid_ = std::min(cap, std::max<int64_t>(1, grid_groups));
     armed_L_ = L;
+    // A logical peer shares the GPU with the router, so it only queues the share once its plan is ready.
+    if (!relay_) {
+        basalt::kernels::wait_word(go_map_, ++go_seq_, s);
+        launch_armed();
+    }
     return true;
+}
+
+void PeerExperts::launch_armed() {
+    Meta* dm = (Meta*) d_meta_;
+    const int64_t cap = armed_tok_ * armed_k_;
+    basalt::kernels::quantize_q8_1_rows_copy(x_map_, armed_tok_, n_embd_, d_q8_, meta_map_, d_meta_, (int) (sizeof(Meta) / 4), stream_);
+    basalt::kernels::native_expert_grouped(armed_L_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cap, cap, d_q8_, d_scratch_,
+                                           d_out_, stream_, armed_grid_);
+    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, cap, n_embd_, stream_, dm->count + 1);
+    queued_ = true;
 }
 
 bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err) {
@@ -446,8 +487,15 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
     bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err);
     if (ok && scratch_used_ > 0) ok = plan_fetched(ids, armed_tok_ * armed_k_, kind, err);
     std::atomic_thread_fence(std::memory_order_release);   // the plan before the word
-    *(volatile uint32_t*) go_ = go_seq_;
     armed_ = false;
+    if (relay_) {
+        if (ok && (rows > 0 || fetched_rows_ > 0)) {
+            const On on(device_);
+            launch_armed();
+        }
+    } else {
+        *(volatile uint32_t*) go_ = go_seq_;
+    }
     launched_rows_ = rows;
     launched_direct_ = true;
     return ok;
@@ -703,8 +751,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
 bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err) {
     const uint8_t* p = slot_ptr(layer, expert);
     if (p == nullptr) { err = "peer experts: an expert to copy out is not resident"; return false; }
-    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
-                                  stream), "copy to the primary", err);
+    return copy_blob_to(dst, 0, p, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer), stream, err);
 }
 
 bool PeerExperts::lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {

@@ -116,7 +116,7 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
                              "everything is loaded; the smallest safe value is %d", o.vram_reserve_mib, min_vram_reserve_mib);
         return 2;
     }
-    if (o.peer_exclusive && (o.peer_device < 1 || !o.resident_cpu_experts || !o.serve)) {
+    if (o.peer_exclusive && (o.peer_device < 0 || !o.resident_cpu_experts || !o.serve)) {
         basalt::log::error("basalt generate", "--peer-exclusive needs a second GPU (--gpu 0,1 --gpu-mode peer), --resident-experts and --serve");
         return 2;
     }

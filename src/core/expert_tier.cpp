@@ -4,6 +4,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/exact_slots.hpp"
 
 #include "basalt/core/load_progress.hpp"
@@ -86,6 +87,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (!core::device_memory(-1, free_b, total_b, why)) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
+    }
+    if (s_.gpus.simulated) {
+        sim_peer_room_.assign(s_.gpus.cards.size(), 0);
+        for (size_t card = 1; card < s_.gpus.cards.size(); ++card)
+            sim_peer_room_[card] = s_.gpus.cards[card].free;
+        const uint64_t held = s_.gpus.unassigned + simulated_peer_reserve();
+        free_b = free_b > held ? free_b - held : 0;
     }
     one_each_ = one_each;
     auto slots_in = [&](uint64_t room, uint64_t left_free) {
@@ -262,17 +270,30 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
 bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
     std::string pe;
     auto p = std::make_unique<core::PeerExperts>();
+    const uint64_t before = s_.gpus.simulated ? core::card_free_bytes(device) : 0;
     bool ok = p->open_plain(device, n_layers_, n_expert_, s_.n_embd, s_.n_ff, peer_rows_, pe);
+    if (ok && s_.gpus.simulated) {
+        uint64_t max_blob = 0;
+        for (const auto& layer : s_.layers) max_blob = std::max(max_blob, layer.blob_bytes);
+        ok = p->simulate_link((size_t) max_blob, pe);
+    }
     if (ok) {
         peers_.push_back(std::move(p));
         ok = open_share(card - 1, pe);
+    }
+    if (ok && s_.gpus.simulated) {
+        const uint64_t after = peers_.back()->room();
+        sim_peer_room_[card] -= std::min(sim_peer_room_[card], before - std::min(before, after));
     }
     if (!ok) err = s_.name + ": a second card cannot open: " + pe;
     return ok;
 }
 
 // Every card is open with its share's buffers, so its room is what its slots will get.
-uint64_t ExpertTier::peer_room(size_t card) const { return peers_[card - 1]->room(); }
+uint64_t ExpertTier::peer_room(size_t card) const {
+    const uint64_t free = peers_[card - 1]->room();
+    return s_.gpus.simulated ? std::min(free, sim_peer_room_[card]) : free;
+}
 
 // The blocks of layers, one slot of each layer as one_each counts them (bigger late layers go to more cards).
 model::PeerSpec ExpertTier::peer_spec() const {
@@ -442,15 +463,26 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             std::vector<int64_t> sizes;
             for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l)
                 for (int s = 0; s < homes_.peer; ++s) sizes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
+            const uint64_t before = s_.gpus.simulated ? peers_[c]->room() : 0;
             if (!peers_[c]->open_slots(sizes, err)) return false;
             // scratch slots for the misses the card fetches over its own link, in what its homes leave above its reserve
-            const uint64_t keep = (uint64_t) s_.peer_reserve_mib << 20, room = peers_[c]->room();
+            const uint64_t free = peers_[c]->room(), keep = (uint64_t) s_.peer_reserve_mib << 20;
+            const size_t card = c + 1;
+            uint64_t room = free;
+            if (s_.gpus.simulated) {
+                const uint64_t budget = sim_peer_room_[card];
+                room = std::min(free, budget - std::min(budget, before - std::min(before, free)));
+            }
             const uint64_t slot = (max_blob + 255) / 256 * 256;
             const int n = room > keep ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
             std::string se;
             if (n > 0 && !peers_[c]->open_scratch(n, max_blob, se))
                 basalt::log::warn(s_.area.c_str(), "second card GPU %d fetches no misses over its link: %s",
                                   peers_[c]->device(), se.c_str());
+            if (s_.gpus.simulated) {
+                const uint64_t after = peers_[c]->room();
+                sim_peer_room_[card] -= std::min(sim_peer_room_[card], before - std::min(before, after));
+            }
         }
     }
     for (int l = 0; l < n_layers_; ++l) {
@@ -1426,8 +1458,8 @@ bool ExpertTier::lend(uint64_t bytes) {
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
-    if (free_b >= bytes + free_floor_) return true;
-    const uint64_t miss = bytes + free_floor_ - free_b;
+    if (free_b >= bytes + free_floor()) return true;
+    const uint64_t miss = bytes + free_floor() - free_b;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
     const int64_t mapped = cache_.mapped_bytes();
     int64_t keep_b = mapped;
@@ -1473,8 +1505,9 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
             return false;
         }
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
-        const bool all = free_b >= free_floor_ + (uint64_t) lent;
-        const int64_t room = all ? lent : free_b > reserve_ + free_floor_ ? (int64_t) (free_b - reserve_ - free_floor_) : 0;
+        const uint64_t floor = free_floor();
+        const bool all = free_b >= floor + (uint64_t) lent;
+        const int64_t room = all ? lent : free_b > reserve_ + floor ? (int64_t) (free_b - reserve_ - floor) : 0;
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
         count_live();
@@ -1493,7 +1526,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const int64_t n = core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, want);
+    const int64_t n = core::policy::reclaim_slots(free_b, reserve_, free_floor(), one_each_, want);
     if (n < 1) {
         err = s_.name + ": the VRAM expert tier cannot take back any of its " + std::to_string(want) + " slots per layer (" +
               std::to_string(free_b >> 20) + " MiB free)";
@@ -1518,7 +1551,7 @@ bool ExpertTier::plan_ext(std::string& err) {
         return false;
     }
     ext_n_ = per_layer_ >= n_expert_ || !cache_.valid()
-        ? 0 : core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+        ? 0 : core::policy::grow_slots(free_b, reserve_ + modules_, free_floor(), one_each_, per_layer_, n_expert_, cap_per_layer_);
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
         err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_n_, " per layer", free_b,
                                         s_.vram_reserve_mib);
@@ -1539,7 +1572,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
         return false;
     }
     if (lent_per_layer_ > 0) {
-        const int64_t n = core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
+        const int64_t n = core::policy::reclaim_slots(free_b, reserve_, free_floor(), one_each_, lent_per_layer_);
         if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
         if (n >= 1) planned_per_layer_ = n;
         if (!core::device_memory(-1, free_b, total_b, why)) {
@@ -1548,7 +1581,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
         }
     }
     ext_n_ = per_layer_ >= n_expert_ || !cache_.valid()
-        ? 0 : core::policy::grow_slots(free_b, reserve_ + (token_ > 0 ? 0 : modules_), free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+        ? 0 : core::policy::grow_slots(free_b, reserve_ + (token_ > 0 ? 0 : modules_), free_floor(), one_each_, per_layer_, n_expert_, cap_per_layer_);
     grow();
     return true;
 }

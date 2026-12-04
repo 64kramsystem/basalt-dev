@@ -237,7 +237,8 @@ private:
     uint16_t* small_bf16(const std::string& name, uint64_t values, core::LoadPlan& reads, int file, std::string& err,
                          uint16_t* dst = nullptr);
     /// Every layer's experts, the ones `spill_` sends to RAM there; their bytes on the card into `experts`.
-    model::Result load_experts(core::LoadPlan& reads, int file, uint64_t& experts);
+    /// If supplied, charge the VRAM used by the secondary stage's experts to its simulated budget.
+    model::Result load_experts(core::LoadPlan& reads, int file, uint64_t& experts, uint64_t* simulated_peer_bytes = nullptr);
     /// Two cards (gpu-mode split): the layer split's cut by the shares (SplitHooks: split_spec and split_place below).
     model::Result plan_cards(const model::LoadRequest& req);
     // gpu-mode peer (PeerHooks): one second card holding spilled experts

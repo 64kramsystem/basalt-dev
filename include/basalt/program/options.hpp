@@ -81,7 +81,7 @@ struct CommonOptions {
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
     /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.
-    std::string gpu, gpu_mode, gpu_share;
+    std::string gpu, gpu_mode, gpu_share, diag_gpu_simulate;
     basalt::model::GpuCards gpus;      ///< the cards chosen, main first, with their mode and shares (set by cli::select_gpus)
     bool gpu_plan = false;
     std::string arch;                  ///< the --model file's architecture

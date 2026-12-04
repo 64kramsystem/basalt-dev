@@ -135,9 +135,9 @@ public:
     /// The bytes `set_peer` takes on the peer card for chunks of up to `chunk` tokens (0: no peer share); the peer tier
     /// leaves them free when it sizes itself.
     static uint64_t peer_bytes(int64_t chunk);
-    /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
-    /// through host staging into the ring.  Independent of set_peer.
-    void set_ring_peer(core::PeerExperts* peer);
+    /// Copy experts from an exclusive peer or simulated peers. Simulated peers share one CUDA device and
+    /// their experts go through the PCIe relay even when a host copy exists. Independent of set_peer.
+    void set_ring_peers(std::vector<core::PeerExperts*> peers);
     /// A stage on another card than the main one: an expert with no pinned host copy that the cache on `device` holds
     /// (`res`: n_layers x n_expert slot or -1, read at every chunk) is copied from that card through host staging into
     /// the ring.  Null `res`: none.

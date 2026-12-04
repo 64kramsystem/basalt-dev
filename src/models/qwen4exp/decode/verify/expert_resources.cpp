@@ -124,8 +124,18 @@ bool Verifier::dm_init(std::string& err) {
             ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
             d->pq2 |= f.gu_type == 42;
         }
-        d->pblocks = dec_moe_peer_blocks(d->pq2);
-        ok = d->pblocks > 0 && cudaStreamCreateWithFlags(&d->ps, cudaStreamNonBlocking) == cudaSuccess &&
+        const int peer_blocks = dec_moe_peer_blocks(d->pq2);
+        int shared_blocks = peer_blocks;
+        if (d->pdev == device_ && shared_blocks > 0) {
+            int sms = 0;
+            if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_) != cudaSuccess) {
+                err = "verify: cannot query multiprocessors for the simulated peer";
+                return false;
+            }
+            // The main graph must be able to publish routes while this persistent kernel waits for them.
+            shared_blocks = std::min(shared_blocks, std::max(1, sms / 4));
+        }
+        ok = shared_blocks > 0 && cudaStreamCreateWithFlags(&d->ps, cudaStreamNonBlocking) == cudaSuccess &&
              basalt::kernels::dec_moe_table_load(d->ps) &&
              cudaMalloc((void**) &d->ptab, (size_t) LE * 8) == cudaSuccess &&
              cudaMemset(d->ptab, 0, (size_t) LE * 8) == cudaSuccess &&
@@ -144,8 +154,8 @@ bool Verifier::dm_init(std::string& err) {
         std::vector<int> devs = {d->pdev};
         for (PeerExperts* xpe : xpeers_)
             if (xpe != nullptr && xpe->valid()) devs.push_back(xpe->device());
-        auto sharing = [&](int dev) { return (int) std::count(devs.begin(), devs.end(), dev); };
-        d->pblocks = std::max(1, d->pblocks / sharing(d->pdev));
+        const auto sharing = [&](int dev) { return (int) std::count(devs.begin(), devs.end(), dev); };
+        d->pblocks = std::max(1, shared_blocks / sharing(d->pdev));
         for (PeerExperts* xpe : xpeers_) {
             if (xpe == nullptr || !xpe->valid()) continue;
             if ((int) d->xp.size() == kDmMaxX) {
@@ -166,7 +176,8 @@ bool Verifier::dm_init(std::string& err) {
             }
             {
                 const OnDevice onx(x.dev);
-                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2) / sharing(x.dev));
+                const int blocks = x.dev == device_ ? shared_blocks : dec_moe_peer_blocks(d->pq2);
+                x.pblocks = std::max(1, blocks / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
                      basalt::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
@@ -182,7 +193,7 @@ bool Verifier::dm_init(std::string& err) {
             if (!ok) { err = "verify: device-planned MoE buffers of a further peer"; return false; }
         }
     }
-    if (d->pdev >= 0) {
+    if (d->pdev >= 0 && d->pdev != device_) {
         hs_init();
         gs_init();
     }

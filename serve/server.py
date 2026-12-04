@@ -137,7 +137,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
     cfg = {}                                            # what the model file implies
     lines = cfg["start_lines"] = []                     # printed with the model's other lines once all are checked
     try:
-        check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
+        check_gpu(a.gpu, a.gpu_mode, a.gpu_share,
+                  simulation=flag_value(file_engine + cli_engine, "--diag-gpu-simulate"))
     except ValueError as e:
         fail(str(e))
     if not a.mock_engine and not (a.model and a.engine_bin):

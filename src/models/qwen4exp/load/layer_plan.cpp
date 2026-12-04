@@ -41,7 +41,7 @@ int layer_plan(Context& context) {
     const int64_t kWindowMib = 96;       // the verify windows, with margin
     const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
     const int64_t kHeadMib = 600;        // the head, on the last stage
-    auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
+    auto stage_room = [&](int dev, bool later, int64_t extra_mib, uint64_t cap) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const cudaError_t e = basalt::core::gpu_mem_info(&fb, &tb); e != cudaSuccess)
@@ -49,7 +49,7 @@ int layer_plan(Context& context) {
                          cudaGetErrorString(e));
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + (pipe_want ? kPairMibLater : 0) : 0) +
                                  extra_mib) << 20;
-        return std::max<int64_t>((int64_t) fb - reserve, 0);
+        return std::max<int64_t>((int64_t) std::min<uint64_t>(fb, cap) - reserve, 0);
     };
     if (multi_gpu || *context.split_same) {
         // the cut by the shares (or --diag-gpu-cut) over what each card holds before its experts: the shared driver over
@@ -64,7 +64,9 @@ int layer_plan(Context& context) {
         in.k = K;
         in.max_context = o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0,
+                                        i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0,
+                                        o.gpus.simulated ? o.gpus.cards[i].free : UINT64_MAX);
         };
         in.split_at = &split_at;
         in.split_devs = &split_devs;

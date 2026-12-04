@@ -58,6 +58,7 @@ std::string gpu_label(const std::vector<GpuCard>& visible, int index);
 struct GpuChoice {
     std::vector<int> cards;
     GpuMode mode = GpuMode::One;
+    std::vector<uint64_t> simulated_bytes;  ///< logical card budgets, empty for physical cards
     std::vector<double> shares;     ///< gpu-share normalized to sum 1, one per card; empty when none was given
     std::vector<std::string> notes; ///< info lines
     std::string warning;            ///< unset with more cards visible
@@ -68,12 +69,13 @@ struct GpuChoice {
 /// when the visible cards could not be listed (no management library and no CUDA_VISIBLE_DEVICES): numbers are then taken
 /// as given and `all` is an error.
 GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& share_text, const std::vector<GpuCard>& visible,
-                      bool known = true);
+                      bool known = true, const std::string& simulate = {});
 
 /// What a model runs: the most cards each mode takes, 0 = the model does not run it.
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89
+    bool simulate_peer = false, simulate_split = false;
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the
@@ -103,6 +105,6 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
 /// narrows the environment the engine inherits, and returns the engine's `gpu` value in `engine_value` and the chosen cards
 /// in `used`. False with `err` set when the settings cannot run. The model's own limits are the engine's to check.
 bool select_gpus(const std::string& text, const std::string& mode_text, const std::string& share_text, const char* label,
-                 std::string& engine_value, std::vector<GpuCard>& used, std::string& err);
+                 std::string& engine_value, std::vector<GpuCard>& used, std::string& err, const std::string& simulate = {});
 
 }  // namespace basalt::program

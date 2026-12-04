@@ -141,6 +141,7 @@ struct SlotDelete {
 using SlotSession = std::unique_ptr<basalt::core::SessionState, SlotDelete>;
 
 struct GpuStage {
+    uint64_t simulated_used = 0;
     int dev = 0;
     int64_t lb = 0, le = 0;
     double pcie_frac = 0.0;

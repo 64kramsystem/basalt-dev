@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
@@ -66,8 +67,9 @@ int sessions(Context& context) {
         stages.push_back(std::make_unique<GpuStage>());
         GpuStage& st = *stages.back();
         st.dev = split_devs[i];
-        if (!stage_preflight(st.dev, err)) return fatal_start_error(err);
+        if (!o.gpus.simulated && !stage_preflight(st.dev, err)) return fatal_start_error(err);
         const basalt::core::OnDevice on(st.dev);
+        const uint64_t before = o.gpus.simulated ? basalt::core::card_free_bytes(st.dev) : 0;
         std::set<std::string> skip_s = skip_base;
         uint64_t pool_s = pool_bytes;
         if (stage_trim) {
@@ -141,6 +143,7 @@ int sessions(Context& context) {
         }
         size_t fb = 0, tb = 0;
         basalt::core::gpu_mem_info(&fb, &tb);
+        if (o.gpus.simulated) st.simulated_used = before - std::min<uint64_t>(before, fb);
         basalt::log::info("basalt generate", "layer split: CUDA%d holds its weights; %.2f GiB free (its session "
                              "follows the split search)", st.dev, (double) fb / 1073741824.0);
     }
@@ -218,6 +221,7 @@ int sessions(Context& context) {
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         const basalt::core::OnDevice on(st.dev);
+        const uint64_t before = o.gpus.simulated ? basalt::core::card_free_bytes(st.dev) : 0;
         void* sbuf_s = nullptr;
         if (cudaMalloc(&sbuf_s, basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
             basalt::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
@@ -242,6 +246,7 @@ int sessions(Context& context) {
             });
         size_t fb = 0, tb = 0;
         basalt::core::gpu_mem_info(&fb, &tb);
+        if (o.gpus.simulated) st.simulated_used += before - std::min<uint64_t>(before, fb);
         basalt::log::info("basalt generate", "layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
                              "%.2f GiB free", st.dev, (long long) st.lb, (long long) st.le,
                      last ? " and the head" : "", (double) fb / 1073741824.0);
@@ -260,7 +265,7 @@ int sessions(Context& context) {
         // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as without --batch
         const char* off = !o.serve ? "it needs --serve" : o.batch < 1 ? "it needs 1 or more slots"
                         : o.batch == 1 && !cli::kv_batch_refusal(o.kv, 2).empty() ? "one slot runs batch windows only with --kv int8"
-                        : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
+                        : split_same || (multi_gpu && o.gpus.simulated) ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "--batch %d is off: %s", o.batch, off);
             o.batch = 0;

@@ -1565,7 +1565,13 @@ private:
                 continue;
             }
             if (src.dev) cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
-            else if (src.peer) cudaMemcpyPeerAsync(dst, m_.device(), src.peer, tier_->peer_for(tl)->device(), el.blob_bytes, copy_);
+            else if (src.peer) {
+                std::string err;
+                if (!tier_->peer_for(tl)->copy_blob_to(dst, m_.device(), src.peer, el.blob_bytes, copy_, err)) {
+                    basalt::log::error("basalt hy4flash", "%s", err.c_str());
+                    return false;
+                }
+            }
             else return false;
             ++e;
         }
@@ -2428,7 +2434,7 @@ private:
                 } else if (src.peer) {
                     ++n_stage_peer_;
                     core::PeerExperts* pe = tier_->peer_for(tl);
-                    cudaMemcpyPeerAsync(dst, m_.device(), src.peer, pe->device(), el.blob_bytes, copy_);
+                    if (!pe->copy_blob_to(dst, m_.device(), src.peer, el.blob_bytes, copy_, err)) return false;
                 } else {
                     err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " is not in RAM (a pack larger than RAM is not run yet)";
                     return false;

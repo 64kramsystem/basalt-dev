@@ -91,6 +91,7 @@ int resident_plan(Context& context) {
         in.n_embd = g.n_embd;
         in.n_ff = g.n_ff;
         in.reserve = (uint64_t) std::max(o.peer_reserve_mib, 128) << 20;
+        if (o.gpus.simulated) in.simulated = &o.gpus;
         in.keep = [pin_map, first_keep](size_t card) -> uint64_t {
             return ((card == 1 ? first_keep : 0) + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB
         };
@@ -252,7 +253,7 @@ int resident_plan(Context& context) {
     auto& pool = *pool_store;
     std::vector<std::pair<int32_t, int32_t>> peer_only;   // experts only the peer holds (--peer-exclusive)
     uint64_t peer_only_bytes = 0;
-    if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
+    if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 0) {
         if (const int rc = open_peer()) return rc;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e)

@@ -1278,6 +1278,13 @@ class GpuChoice(unittest.TestCase):
         for good in ((None,), ("",), ("0",), ("1,0", "peer"), ([0, 1], "split"), ("all", "tensor"), ("all",), (0,), ("0,1", "peer", "3,1"),
                      ([0, 1], "split", [3, 1]), ("all", "peer", "1,1,1")):
             check_gpu(*good)
+        check_gpu("0", "peer", "3,1", simulation="45056,45056")
+        check_gpu("0", "split", simulation="45056,45056")
+        check_gpu("0", "peer", "3,2,2,1", simulation="8000,7900,7800,7700")
+        with self.assertRaisesRegex(ValueError, "needs one physical GPU"):
+            check_gpu("0,1", "peer", simulation="45056,45056")
+        with self.assertRaisesRegex(ValueError, "expected one positive number"):
+            check_gpu("0", "split", "1,1", simulation="8000,7900,7800,7700")
         texts = {("auto",): 'gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("a,b",): 'gpu "a,b": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("0,0",): 'gpu "0,0": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',

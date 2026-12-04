@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -51,7 +52,9 @@ public:
               int64_t max_slots, LoadPlan& reads, std::string& err);
     /// `open` in two steps, for several peers sharing out one ranking: `prepare` takes the card's buffers (no slots),
     /// `fill` sizes the slots for exactly `pick` and queues those experts' copies in `reads`.
-    bool prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, std::string& err);
+    bool prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff,
+                 std::string& err, bool simulated = false);
+    bool simulated() const { return relay_ != nullptr; }
     bool fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err);
     /// Once the queued copies have landed: the first slot read back and compared with its expert's bytes.
     bool verify_fill(std::string& err);
@@ -59,6 +62,9 @@ public:
     /// `rows`: the pinned, portable, mapped host rows a share lands in; a share's activations are pinned, portable
     /// and mapped too. A null `rows`: the card writes into the `out` of each launch, never into an armed share's rows.
     bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows, std::string& err);
+    /// A logical peer on the main GPU uses pinned host memory for transfers and queues its work after routing.
+    bool simulate_link(size_t max_blob, std::string& err);
+    bool copy_blob_to(void* dst, int dst_device, const void* src, size_t bytes, cudaStream_t stream, std::string& err);
     /// The device bytes free for expert slots.
     uint64_t room() const;
     /// Slots of the given sizes; `admit` says which expert each holds and the loader writes it at `slot_ptr`.
@@ -198,6 +204,7 @@ public:
     double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
 
 private:
+    void launch_armed();
     int device_ = -1;
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;
@@ -239,7 +246,12 @@ private:
     bool armed_ = false;                              ///< a share waits for its plan
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
     int64_t armed_tok_ = 0, armed_k_ = 0;
+    int64_t armed_grid_ = 0;
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too
+    void* relay_ = nullptr;
+    size_t relay_bytes_ = 0;
+    cudaEvent_t relay_done_ = nullptr;
+    std::mutex relay_mutex_;
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch slots, `scratch_bytes_` apart
     uint64_t scratch_bytes_ = 0;
     std::vector<int64_t> scratch_;                    ///< [scratch slot] the expert fetched into it, or -1

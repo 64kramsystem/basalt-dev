@@ -128,7 +128,7 @@ int prompt_split(Context& context) {
     }
     // ---- the peer's experts: the ranked pairs the primary does not hold.  Without --peer-exclusive they are copies of
     // experts the RAM complement holds, so with the complement built they are read from it, not from the file.
-    if (o.peer_device >= 1 && !peer.valid())
+    if (o.peer_device >= 0 && !peer.valid())
         if (const int rc = open_peer()) return rc;
     for (auto& st : pstages) st->tier = &peers.tier(st->tier_at + 1);
     // ---- the prompt-time split: a part of a prompt longer than a chunk is read across the cards at the cuts the shares give

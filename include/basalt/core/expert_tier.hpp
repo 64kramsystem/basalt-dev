@@ -33,6 +33,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -181,7 +182,7 @@ public:
     /// Main card bytes the tier, the caches and the prompt path leave free: --vram-reserve-mib, or `mib` once set
     /// (`mib` < 0: back to the start's). The arena is not resized here.
     void set_free_floor(int64_t mib);
-    uint64_t free_floor() const { return free_floor_; }
+    uint64_t free_floor() const { return free_floor_ + s_.gpus.unassigned + simulated_peer_reserve(); }
 
     /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
     /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
@@ -349,6 +350,9 @@ private:
     // model::PeerHooks: each second card's plain slots and prompt share, the blocks dealt by the rooms they leave
     bool peer_card(size_t card, int device, std::string& err) override;
     uint64_t peer_room(size_t card) const override;
+    uint64_t simulated_peer_reserve() const {
+        return std::accumulate(sim_peer_room_.begin(), sim_peer_room_.end(), uint64_t{0});
+    }
     model::PeerSpec peer_spec() const override;
     bool peer_place(const model::PeerPlacement& p, std::string& err) override;
     std::string peer_main() const override;
@@ -438,6 +442,7 @@ private:
     uint64_t tick_ = 0;
     uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
+    std::vector<uint64_t> sim_peer_room_;   ///< [logical card] unused peer budgets kept clear by the main tier
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;

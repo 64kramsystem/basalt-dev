@@ -133,7 +133,8 @@ struct Prefill::Impl {
     std::vector<int32_t> tok_host;
     std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
     bool peer_share = true;                  // set_peer_share
-    core::PeerExperts* ring_peer = nullptr;  // --peer-exclusive: experts held only there are copied from its memory
+    std::vector<core::PeerExperts*> ring_peers;   // remote caches on one physical device
+    const uint8_t* ring_blob(int64_t layer, int32_t expert) const;
     // set_ring_remote: another card's cache, read for the experts without a pinned host copy
     const int32_t* remote_res = nullptr;
     const core::ExpertCache* remote_cache = nullptr;

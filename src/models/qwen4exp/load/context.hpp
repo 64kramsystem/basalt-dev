@@ -42,7 +42,7 @@ struct Context {
     std::vector<std::pair<int32_t, int32_t>>* profile_loaded = nullptr;
     const bool* pf_borrow = nullptr;
     const int64_t* kWindowMib = nullptr;
-    std::function<int64_t(int, bool, int64_t)> stage_room;
+    std::function<int64_t(int, bool, int64_t, uint64_t)> stage_room;
     const std::set<std::string>* skip_base = nullptr;
     const bool* stage_trim = nullptr;
     std::function<void (int64_t, int64_t, std::set<std::string> &)> add_foreign;

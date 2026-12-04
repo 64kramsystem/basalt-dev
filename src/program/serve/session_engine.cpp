@@ -98,7 +98,9 @@ public:
     std::string identity_words() const {
         const basalt::core::Json* nm = model_file.meta().get("name");
         std::string ids;
-        for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
+        const size_t physical_cards = o.gpus.simulated ? 1 : o.gpus.cards.size();
+        for (size_t i = 0; i < physical_cards; ++i) {
+            const auto& c = o.gpus.cards[i];
             const int d = c.device;
             std::string bus;
             if (basalt::core::device_pci_bus_id(d, bus)) ids += (ids.empty() ? "" : ",") + bus;

@@ -270,7 +270,8 @@ int main(int argc, char** argv) {
     {
         std::string gpu_value;
         std::vector<GpuCard> used;
-        if (!select_gpus(gpu_given, arg_value(args, "--gpu-mode"), arg_value(args, "--gpu-share"), "basalt-probe", gpu_value, used, err)) {
+        if (!select_gpus(gpu_given, arg_value(args, "--gpu-mode"), arg_value(args, "--gpu-share"), "basalt-probe", gpu_value,
+                         used, err, arg_value(args, "--diag-gpu-simulate"))) {
             basalt::log::error("basalt-probe", "%s", err.c_str());
             return 2;
         }

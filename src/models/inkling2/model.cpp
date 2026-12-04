@@ -1,6 +1,7 @@
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card (with the layer split the later
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "models/inkling2/model.hpp"
 
@@ -87,6 +88,21 @@ uint64_t expert_stride(int type, uint64_t blob) {
     }
     const uint64_t unit = block / a * 16;
     return (blob + unit - 1) / unit * unit;
+}
+
+bool simulated_free_vram(size_t& free, std::string& err) {
+    size_t total = 0;
+    const cudaError_t status = core::gpu_mem_info(&free, &total);
+    if (status == cudaSuccess) return true;
+    err = std::string("cannot read free VRAM for the simulated split: ") + cudaGetErrorString(status);
+    return false;
+}
+
+bool charge_simulated_vram(size_t before, uint64_t& used, std::string& err) {
+    size_t after = 0;
+    if (!simulated_free_vram(after, err)) return false;
+    used += before - std::min(before, after);
+    return true;
 }
 }  // namespace
 
@@ -271,6 +287,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     // two cards (gpu-mode split): the layer split's cut from the shares (model/multi_gpu.hpp)
     if (req.gpus.mode == program::GpuMode::Split)
         if (model::Result r = plan_cards(req); !r.ok()) return r;
+    const bool simulate_split = req.gpus.simulated && cut_ > 0;
+    // Measure the secondary allocations separately while both stages share the same VRAM counter.
+    uint64_t peer_bytes = 0;
+    size_t peer_before = 0;
+
     // the loop's message queries of every core layer in one array on each card that runs a core layer: a pass's messages
     // are one launch
     const uint64_t msg_floats = (uint64_t) kStreams * n_embd;
@@ -279,13 +300,17 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         for (int l = g.loop_start; l < g.loop_end; ++l) runs = runs || card_of(l) == c;
         if (!runs) continue;
         cudaSetDevice(card_device(c));
+        const bool measure_peer = simulate_split && c == 1;
+        if (measure_peer && !simulated_free_vram(peer_before, err)) return fail(err);
         if (!(msg_queries_[c] = reinterpret_cast<float*>(device_buf((uint64_t) (g.loop_end - g.loop_start) * msg_floats * 4))))
             return fail("out of device memory loading the loop's message queries");
+        if (measure_peer && !charge_simulated_vram(peer_before, peer_bytes, err)) return fail(err);
     }
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         ldev_ = card_device(card_of(l));   // the layer's weights on its card
         cudaSetDevice(ldev_);
+        if (simulate_split && l == cut_ && !simulated_free_vram(peer_before, err)) return fail(err);
         const bool full = !g.swa[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
         // the fused projection
@@ -373,6 +398,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         w.blob_bytes = el.blob_bytes;
         w.expert_stride = expert_stride(el.gu_type, el.blob_bytes);
     }
+    if (simulate_split && !charge_simulated_vram(peer_before, peer_bytes, err)) return fail(err);
     ldev_ = device_;
     cudaSetDevice(device_);
     fp8_ = req.kv == "fp8";
@@ -415,19 +441,36 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t shared = shared_bytes(g, dspark_ != nullptr);
         if (cut_ > 0) {   // the layer split: each card holds its layers' experts (no spill), checked once they are placed
             if (req.expert_cache > 0) return fail("--expert-cache takes one card; the layer split keeps every expert on its card");
-            if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
+            if (model::Result r = load_experts(reads, file, experts, simulate_split ? &peer_bytes : nullptr); !r.ok()) return r;
+            uint64_t simulated_room[2] = {};
+            if (simulate_split) {
+                size_t free = 0;
+                if (!simulated_free_vram(free, err)) return fail(err);
+                const uint64_t peer_budget = req.gpus.cards[1].free;
+                if (peer_bytes > peer_budget)
+                    return fail("the layer split at layer " + std::to_string(cut_) + ": logical card 1 needs " +
+                                model::gib(peer_bytes) + " for its weights with a budget of " + model::gib(peer_budget));
+                simulated_room[1] = peer_budget - peer_bytes;
+                const uint64_t held = req.gpus.unassigned + simulated_room[1];
+                simulated_room[0] = free - std::min<uint64_t>(free, held);
+            }
             for (int c = 0; c < 2; ++c) {
-                cudaSetDevice(card_device(c));
-                size_t fb = 0, tb = 0;
-                basalt::core::gpu_mem_info(&fb, &tb);
+                uint64_t room = simulated_room[c];
+                if (!simulate_split) {
+                    cudaSetDevice(card_device(c));
+                    size_t free = 0, total = 0;
+                    core::gpu_mem_info(&free, &total);
+                    room = free;
+                }
                 const uint64_t need = (session_bytes(g, want, fp8_, int8_, cut_, c) +
                                        (c == 0 && dspark_ ? dspark_session_bytes(pack_, want) : 0)) * n_sess +
                                       (c == 0 ? shared + spare : shared_bytes(g, false) + kCardSpare);
-                if (need > fb) {
+                if (need > room) {
                     cudaSetDevice(device_);
-                    return fail("the layer split at layer " + std::to_string(cut_) + ": card " + std::to_string(card_device(c)) +
+                    return fail("the layer split at layer " + std::to_string(cut_) + ": " +
+                                (simulate_split ? "logical card " + std::to_string(c) : "card " + std::to_string(card_device(c))) +
                                 " needs " + std::to_string(need >> 20) + " MiB beside its weights for --max-context " + std::to_string(want) +
-                                ", " + std::to_string(fb >> 20) + " MiB are free (a smaller --max-context, --kv fp8, or one card)");
+                                ", " + std::to_string(room >> 20) + " MiB are free (a smaller --max-context, --kv fp8, or one card)");
                 }
             }
             cudaSetDevice(device_);
@@ -528,8 +571,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     return r;
 }
 
-model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64_t& experts) {
+model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64_t& experts, uint64_t* simulated_peer_bytes) {
     const Geometry& g = pack_.geo;
+    size_t peer_before = 0;
+    std::string err;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     auto device_buf = [&](uint64_t bytes) -> uint8_t* {
         void* p = nullptr;
@@ -567,6 +612,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
         const std::vector<int32_t>& slot = spill_.slot.empty() ? std::vector<int32_t>() : spill_.slot[(size_t) l];
         const int dev = card_device(card_of(l));   // the layer's card (a spill runs on one card only)
         cudaSetDevice(dev);
+        if (simulated_peer_bytes && l == cut_ && !simulated_free_vram(peer_before, err)) return fail(err);
         if (slot.empty()) {
             // the prompt path reads the last expert's down rows (n_ff 1152 columns) on to a multiple of 256 values: zeros there
             const uint64_t past = std::max<uint64_t>(
@@ -671,6 +717,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             basalt::core::device_copy(w.blob_table, table.data(), table.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess)
             return fail("out of device memory loading layer " + std::to_string(l) + "'s expert table");
     }
+    if (simulated_peer_bytes && !charge_simulated_vram(peer_before, *simulated_peer_bytes, err)) return fail(err);
     cudaSetDevice(device_);
     return {};
 }
@@ -708,6 +755,13 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
     const uint64_t slot_rest = session_bytes(g, want, fp8, int8, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
     s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2) + slot_rest * n_sess + (req.spec >= 2 ? 1000ull << 20 : 0),
                kCardSpare + shared_bytes(g, false) + slot_rest * n_sess};
+    if (c.simulated) {
+        const uint64_t peer = c.cards[1].free;
+        const uint64_t reserved = c.unassigned + peer;
+        const uint64_t free = basalt::core::card_free_bytes(device_);
+        s.room = {free > reserved ? free - reserved : 0, peer};
+        return s;
+    }
     for (const model::GpuCards::Card& card : c.cards) {
         cudaSetDevice(card.device);
         size_t free_b = 0, total_b = 0;

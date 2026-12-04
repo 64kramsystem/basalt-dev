@@ -62,11 +62,7 @@ bool Prefill::Run::Chunk::start_stream() {
                 if (ppc && ppc->peer && ppc->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
                 int job = -1;
                 const uint8_t* b = nullptr;
-                if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)) {   // no host copy: from the peer
-                    seq.push_back({(int32_t) l, e, nullptr, -1, m.ring_peer->slot_ptr(l, e)});
-                    continue;
-                }
-                if (const uint8_t* rp = remote_blob(l, e)) {   // no pinned host copy: from the other card's cache
+                if (const uint8_t* rp = remote_blob(l, e)) {
                     seq.push_back({(int32_t) l, e, nullptr, -1, rp});
                     continue;
                 }
@@ -88,6 +84,10 @@ bool Prefill::Run::Chunk::start_stream() {
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
     peer_async = remote_device >= 0 && m.peer_stage.setup(remote_device, (size_t) MAXBLOB());
+    if (remote_device == m.device && !peer_async) {
+        err = "prefill: cannot allocate the simulated PCIe relay";
+        return false;
+    }
     if (threaded_issue) {
         issuer = std::thread([this] {
             const core::OnDevice od(m.device);

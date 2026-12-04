@@ -33,6 +33,7 @@ public:
         std::vector<std::function<bool(std::string&)>>* after = nullptr;      ///< checks once the pass landed
         int64_t n_layers = 0, n_expert = 0, n_embd = 0, n_ff = 0;
         uint64_t reserve = 0;           ///< what every peer leaves free past its experts (--peer-reserve-mib, 128 MiB at least)
+        const basalt::model::GpuCards* simulated = nullptr;  ///< the logical cards' initial budgets
         std::function<uint64_t(size_t card)> keep;   ///< what a card keeps free besides: its prompt buffers and splits
         bool stages = false;            ///< a long prompt's chunk is read in stages over the cards
     };
@@ -57,6 +58,7 @@ private:
     basalt::core::PeerExperts& first_;
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>& more_;
     Open in_;
+    std::vector<uint64_t> simulated_used_;   ///< [logical card] setup allocations
     std::vector<std::pair<int32_t, int32_t>> outside_;   ///< the ranked experts the main card does not hold
 };
 

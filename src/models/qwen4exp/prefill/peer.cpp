@@ -19,8 +19,14 @@
 namespace basalt::prefill {
 using namespace detail;
 
-void Prefill::set_ring_peer(core::PeerExperts* peer) {
-    impl_->ring_peer = peer != nullptr && peer->valid() ? peer : nullptr;
+void Prefill::set_ring_peers(std::vector<core::PeerExperts*> peers) {
+    impl_->ring_peers = std::move(peers);
+}
+
+const uint8_t* Prefill::Impl::ring_blob(int64_t layer, int32_t expert) const {
+    for (core::PeerExperts* peer : ring_peers)
+        if (const uint8_t* blob = peer->slot_ptr(layer, expert)) return blob;
+    return nullptr;
 }
 
 void Prefill::set_ring_remote(const int32_t* res, const core::ExpertCache* cache, int device) {

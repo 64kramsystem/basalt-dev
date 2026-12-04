@@ -501,7 +501,12 @@ int QfnRuntime::init_prompt() {
                                  "context, or read prompts in smaller chunks (--prefill 512)");
         return 1;
     }
-    if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
+    std::vector<basalt::core::PeerExperts*> ring_peers;
+    if (peer.valid() && (peer.exclusive() || o.gpus.simulated)) ring_peers.push_back(&peer);
+    if (o.gpus.simulated)
+        for (const auto& tier : xpeers)
+            if (tier->valid()) ring_peers.push_back(tier.get());
+    sp.set_ring_peers(ring_peers);
     if (peer.valid()) {
         if (!sp.set_peer(&peer, err)) {   // the routed-only chunks' rows, up to kPeerSlowRows
             basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
@@ -567,6 +572,11 @@ int QfnRuntime::init_prompt() {
         }
         if (ok) {
             st.sp.set_ring_remote(host_res.data(), &xcache, 0);
+            if (o.gpus.simulated) {
+                auto others = ring_peers;
+                std::erase(others, st.tier);
+                st.sp.set_ring_peers(std::move(others));
+            }
             basalt::log::info("basalt serve", "prompt split: CUDA%d can take layers %lld-%lld of a long prompt (chunks up "
                                  "to %lld tokens, links %.1f/%.1f GB/s); %zu MiB free on it (%zu before)", st.dev,
                               (long long) st.lo, (long long) st.hi - 1, (long long) split_chunk_max,

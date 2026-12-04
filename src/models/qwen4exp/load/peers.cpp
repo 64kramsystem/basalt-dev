@@ -1,6 +1,8 @@
 // src/models/qwen4exp/load/peers.cpp - see peers.hpp.
 #include "peers.hpp"
 
+#include "basalt/core/card_link.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -10,6 +12,7 @@ namespace basalt::models::qwen4exp::engine_local {
 
 void TierPeers::set_open(const Open& in) {
     in_ = in;
+    simulated_used_.assign(in.simulated ? in.simulated->cards.size() : 0, 0);
     outside_.clear();
     for (const auto& pr : *in.profile)
         if (in.main->slot_of(pr.first, pr.second) < 0) outside_.push_back(pr);
@@ -17,11 +20,24 @@ void TierPeers::set_open(const Open& in) {
 
 bool TierPeers::peer_card(size_t card, int device, std::string& err) {
     while (more_.size() + 2 <= card) more_.push_back(std::make_unique<basalt::core::PeerExperts>());
-    return tier(card).prepare(device, *in_.src, in_.n_layers, in_.n_expert, in_.n_embd, in_.n_ff, err);
+    auto& p = tier(card);
+    const bool sim = in_.simulated != nullptr;
+    const uint64_t before = sim ? basalt::core::card_free_bytes(device) : 0;
+    if (!p.prepare(device, *in_.src, in_.n_layers, in_.n_expert, in_.n_embd, in_.n_ff, err, sim)) return false;
+    if (sim) {
+        if (!p.simulate_link(basalt::kernels::cpu::expert_layout().max_blob, err)) return false;
+        simulated_used_[card] = before - std::min(before, p.room());
+    }
+    return true;
 }
 
 uint64_t TierPeers::peer_room(size_t card) const {
-    const uint64_t free = tier(card).room(), keep = in_.keep ? in_.keep(card) : 0;
+    uint64_t free = tier(card).room();
+    if (in_.simulated) {
+        const uint64_t budget = in_.simulated->cards[card].free;
+        free = std::min(free, budget - std::min(budget, simulated_used_[card]));
+    }
+    const uint64_t keep = in_.keep ? in_.keep(card) : 0;
     return free > keep ? free - keep : 0;
 }
 
